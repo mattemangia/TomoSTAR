@@ -193,6 +193,11 @@ public class PipelineTests : IClassFixture<PipelineTests.SmallDataSet>
         Assert.True(File.Exists(Path.Combine(outDir, "lcurve.svg")));
         var written = JsonNode.Parse(File.ReadAllText(cfg))!;
         Assert.Equal(20, written["Tomography"]!["Smoothing"]!.GetValue<double>());
+        // The choice goes with its units and the grid it was measured on, and reads back.
+        var read = TomoConfig.Build(cfg, [], null).Tomography;
+        Assert.Equal(RegularisationUnits.Absolute, read.RegularisationUnits);
+        Assert.NotNull(read.RegularisationChosenOn);
+        Assert.True(read.RegularisationFits(_set.Result.Grid));
     }
 
     /// <summary>The library example of the README, as written there.</summary>

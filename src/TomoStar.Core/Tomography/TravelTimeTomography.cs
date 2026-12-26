@@ -30,11 +30,47 @@ public enum StartingVpVs
     Constant
 }
 
+/// <summary>What the damping and the smoothing of the velocity fields are measured against.</summary>
+public enum RegularisationUnits
+{
+    /// <summary>Row weights as given, against data rows weighted by 1/sigma: their effect depends on the node spacing, on the number of rays and on the pick uncertainties.</summary>
+    Absolute,
+
+    /// <summary>
+    /// In units of the data's sensitivity to a typical node: the weights are multiplied by the norm of a typical data
+    /// column (rows weighted by 1/sigma; <see cref="Regularization.TypicalColumnNorm"/>) of each field, taken at the first iteration. Damping 1
+    /// then halves what the data alone would give such a node (one of the well covered: those holding half of the data's
+    /// sensitivity), on any grid, with any number of picks and whatever their uncertainties; P and S (or Vp/Vs) are each measured against their own data.
+    /// </summary>
+    RelativeToData
+}
+
 public sealed class TomographySettings
 {
+    /// <summary>
+    /// Settings with the regularisation relative to the data (<see cref="RegularisationUnits.RelativeToData"/>) and its
+    /// default values. <c>new TomographySettings()</c> keeps the absolute weights, as existing configurations have them.
+    /// </summary>
+    public static TomographySettings Relative() => new()
+    {
+        RegularisationUnits = RegularisationUnits.RelativeToData, DampingVelocity = DefaultRelativeDamping, Smoothing = DefaultRelativeSmoothing
+    };
+
+    public const double DefaultRelativeDamping = 0.2;
+    public const double DefaultRelativeSmoothing = 0.5;
+
+    /// <summary>Whether damping and smoothing are absolute row weights (default) or relative to the data.</summary>
+    public RegularisationUnits RegularisationUnits { get; set; } = RegularisationUnits.Absolute;
+
     public RayMethod RayMethod { get; set; } = RayMethod.FastMarching;
     public bool UseOpenCl { get; set; } = true;
+
+    /// <summary>Differentiate the actual CPU eikonal stencil rather than approximate it with geometric ray lengths.</summary>
+    public bool ConsistentEikonalSensitivities { get; set; } = true;
+
     public int ForwardRefinement { get; set; } = 2;
+    /// <summary>Minimum bottom of the forward domain, km; inversion volume stays unchanged.</summary>
+    public double MinimumForwardDepthKm { get; set; }
     public int Iterations { get; set; } = 5;
     public bool InvertP { get; set; } = true;
     public bool InvertS { get; set; } = true;
@@ -55,6 +91,22 @@ public sealed class TomographySettings
     /// wants more regularisation than Vp. Choose it with the Vp/Vs leakage and resolution tests.
     /// </summary>
     public double SRegularisationFactor { get; set; } = 1;
+
+    /// <summary>
+    /// The grid on which <see cref="DampingVelocity"/> and <see cref="Smoothing"/> were measured (by
+    /// 'tomostar lcurve --update-config'); null when they were typed or are the defaults. The
+    /// rows of both are per node, so their weight against the data depends on the node spacing: on central Italy picks
+    /// the L-curve corner is damping 10 / smoothing 20 on 10 km nodes and 2 / 5 on 2 km nodes. Values measured on one
+    /// grid and used on another flatten (finer grid) or roughen (coarser grid) the model.
+    /// </summary>
+    public GridDefinition? RegularisationChosenOn { get; set; }
+
+    /// <summary>
+    /// Whether <paramref name="grid"/> has the node spacing of <see cref="RegularisationChosenOn"/> (within 10 %);
+    /// true when the values were not measured on any grid.
+    /// </summary>
+    public bool RegularisationFits(GridDefinition grid) => RegularisationUnits == RegularisationUnits.RelativeToData || RegularisationChosenOn is not { } g ||
+        (Math.Abs(g.DLat / grid.DLat - 1) < 0.1 && Math.Abs(g.DLon / grid.DLon - 1) < 0.1 && Math.Abs(g.DDepth / grid.DDepth - 1) < 0.1);
 
     /// <summary>How roughness is penalised: the Laplacian (default) or one of the other <see cref="Tomography.SmoothingMethod"/>s. The adaptive grid and parameter lattices use the Laplacian.</summary>
     public SmoothingMethod SmoothingMethod { get; set; } = SmoothingMethod.Laplacian;
@@ -82,13 +134,25 @@ public sealed class TomographySettings
 
     /// <summary>
     /// Largest change of slowness (as a fraction) one iteration may make at any node: a longer
-    /// Gauss-Newton step is shortened (the whole update scaled), as the linearisation holds only near
-    /// the current model. Without it a 1-D inversion from a poor starting model oscillates.
+    /// Gauss-Newton step is shortened, as the linearisation holds only near the current model. Without
+    /// it a 1-D inversion from a poor starting model oscillates. See <see cref="StepLimitQuantile"/>.
     /// </summary>
     public double MaxSlownessStep { get; set; } = 0.1;
 
-    /// <summary>Bounds of Vp/Vs kept at every node whatever the parameterisation.</summary>
-    public double VpVsMin { get; set; } = 1.4;
+    /// <summary>
+    /// Quantile of the velocity changes that sets the step scale (<see cref="StepLimiter"/>): the update is
+    /// scaled so that this quantile moves at most <see cref="MaxSlownessStep"/>, and the columns still beyond it
+    /// are clipped one by one. 1 scales the whole update by the single largest change (the former
+    /// behaviour), which lets a few unconstrained cells throttle the whole model.
+    /// </summary>
+    public double StepLimitQuantile { get; set; } = 0.99;
+
+    /// <summary>
+    /// Bounds of Vp/Vs kept at every node whatever the parameterisation. The lower bound is sqrt 2 (Poisson's ratio 0):
+    /// below it Poisson's ratio is negative, which no crustal rock has; a node held there is an artefact (typically
+    /// a cell crossed by S rays and almost no P rays) and should be read as unconstrained.
+    /// </summary>
+    public double VpVsMin { get; set; } = Math.Sqrt(2);
 
     /// <summary>
     /// Line search: when an update makes the weighted misfit worse, it is undone and half of it is
@@ -176,6 +240,9 @@ public sealed class IterationStats
 
     /// <summary>Factor the update was shortened by (1 = full Gauss-Newton step).</summary>
     public double StepScale { get; set; } = 1;
+
+    /// <summary>Velocity columns of the update clipped at the step limit (<see cref="StepLimiter"/>).</summary>
+    public int ClippedColumns { get; set; }
     public double Roughness { get; set; }
     public int MatrixRows { get; set; }
     public int MatrixColumns { get; set; }
@@ -272,7 +339,7 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
     public ForwardDomain? Domain => _domain;
 
     private ForwardDomain MakeDomain(ObservationSet data, double[] startVp, double[] startVs) =>
-        ForwardDomain.For(Grid, Settings.ForwardRefinement, data.HasOutsidePoints, data.Points(), Background, startVp, startVs, log);
+        ForwardDomain.For(Grid, Settings.ForwardRefinement, data.HasOutsidePoints, data.Points(), Background, startVp, startVs, log, minimumBottomDepthKm: Settings.MinimumForwardDepthKm);
 
     /// <summary>
     /// Sets the forward domain from <paramref name="data"/> for engines driven from outside
@@ -404,7 +471,7 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
 
         EikonalOpenCl? gpu = null;
         var solverName = s.RayMethod == RayMethod.Straight ? "straight rays" : "fast marching (CPU)";
-        if (s.RayMethod == RayMethod.FastMarching && s.UseOpenCl)
+        if (s.RayMethod == RayMethod.FastMarching && s.UseOpenCl && !s.ConsistentEikonalSensitivities)
         {
             gpu = EikonalOpenCl.TryCreate(log);
             if (gpu != null) solverName = $"OpenCL fast sweeping on {gpu.Device} + CPU";
@@ -416,9 +483,12 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
             log?.Invoke("Station corrections of earlier runs are not used (station corrections are off).");
         }
         _domain = MakeDomain(data, startVp, startVs);
+        _regularisationScale = null;
         PrepareLattice();
         using var lsqrDevice = s.UseOpenCl ? LsqrOpenCl.TryCreate(log) : null;
         log?.Invoke($"Tomography: {data.Events.Count} events, {data.Stations.Count} stations, {data.Arrivals.Count} arrivals; grid {Grid.Nx}×{Grid.Ny}×{Grid.Nz}; forward {solverName}.");
+        if (s.RayMethod == RayMethod.FastMarching && s.ConsistentEikonalSensitivities)
+            log?.Invoke("Slowness sensitivities: recorded CPU eikonal stencils and model interpolation; coverage uses geometric ray lengths.");
         foreach (var w in data.Warnings) log?.Invoke("Warning: " + w);
         // Double difference: the event pairs are chosen once, from the starting hypocentres.
         var dd = s.DoubleDifference is { Enabled: true } && !s.Layered ? s.DoubleDifference : null;
@@ -486,11 +556,11 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
                 snapshot = State.Take(data, sP, sS);
                 previousWrms = set != null ? Objective(data, ddRows, set.AbsoluteWeight) : st.WeightedRms;
                 lastSet = set;
-                (lastStep, st.StepScale) = Capped(sol.Solution, layout);
+                (lastStep, st.StepScale, st.ClippedColumns) = Capped(sol.Solution, layout);
                 lastLayoutApplied = layout;
                 ApplyUpdate(data, lastStep, layout, sP, sS, sRefP, sRefS, kRef, st);
                 st.Roughness = Regularization.Roughness(Grid, sP.Select((x, i) => x / sRefP[i] - 1).ToArray(), s.VerticalSmoothingWeight, s.SmoothingScale);
-                log?.Invoke($"  LSQR {sol.Iterations} it. ({sol.StopReason}), |Δm| {st.UpdateNorm:0.000}{(st.StepScale < 1 ? $" (step shortened to {st.StepScale:P0})" : "")}, mean hypocentre shift {st.MeanHypocentreShiftKm:0.00} km.");
+                log?.Invoke($"  LSQR {sol.Iterations} it. ({sol.StopReason}), |Δm| {st.UpdateNorm:0.000}{(st.StepScale < 1 ? $" (step shortened to {st.StepScale:P0})" : "")}{(st.ClippedColumns > 0 ? $", {st.ClippedColumns} velocity columns clipped at {s.MaxSlownessStep:P0}" : "")}, mean hypocentre shift {st.MeanHypocentreShiftKm:0.00} km.");
                 lastG = g;
                 lastLayout = layout;
             }
@@ -550,7 +620,7 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
 
     internal List<RayRow> Forward(ObservationSet data, double[] sP, double[] sS, EikonalOpenCl? gpu, bool keepRays,
         IProgress<(double, string)>? progress, double frac0, CancellationToken ct, double span = 0) =>
-        new RayKernels(Grid, _domain ?? ForwardDomain.Refined(Grid.Definition, Settings.ForwardRefinement), Settings.RayMethod, WorkFolder, log)
+        new RayKernels(Grid, _domain ?? ForwardDomain.Refined(Grid.Definition, Settings.ForwardRefinement), Settings.RayMethod, WorkFolder, log, Settings.ConsistentEikonalSensitivities)
             .Compute(data, sP, sS, gpu, keepRays ? Settings.StoredRayPoints : 0, progress, frac0, ct, span);
 
     /// <summary>One point of a regularisation trade-off curve.</summary>
@@ -571,8 +641,9 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
         var sRefS = startVs.Select(v => 1 / v).ToArray();
         var kRef = startVp.Zip(startVs, (p, q) => p / q).ToArray();
         _domain = MakeDomain(data, startVp, startVs);
+        _regularisationScale = null;
         PrepareLattice();
-        EikonalOpenCl? gpu = s.RayMethod == RayMethod.FastMarching && s.UseOpenCl ? EikonalOpenCl.TryCreate(log) : null;
+        EikonalOpenCl? gpu = s.RayMethod == RayMethod.FastMarching && s.UseOpenCl && !s.ConsistentEikonalSensitivities ? EikonalOpenCl.TryCreate(log) : null;
         List<RayRow> rows;
         try
         {
@@ -637,6 +708,15 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
     public static (double Damping, double Smoothing) ChooseRegularisation(IReadOnlyList<TradeOffSummary> points)
     {
         if (points.Count == 0) throw new ArgumentException("No trade-off points.");
+        // More damping cannot fit the data better. A smoothing row whose misfit falls as the damping grows was not solved
+        // (LSQR stopped at its iteration limit on a system the heavy smoothing made ill-conditioned: its misfits were
+        // above that of no model at all on central Italy): such rows carry no trade-off and are left out.
+        var solved = points.GroupBy(p => p.Smoothing).Where(g =>
+        {
+            var list = g.OrderBy(p => p.Damping).ToList();
+            return list.Count < 2 || list[^1].ResidualNorm >= 0.995 * list.Max(p => p.ResidualNorm);
+        }).SelectMany(g => g).ToList();
+        if (solved.Count > 0) points = solved;
         var corners = points.GroupBy(p => p.Smoothing).OrderBy(g => g.Key).Select(g =>
         {
             var list = g.OrderBy(p => p.Damping).ToList();
@@ -653,29 +733,45 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
     }
 
     /// <summary>
-    /// Index of the L-curve corner: the point farthest from the chord between the two ends of (log ‖r‖, log ‖x‖), each axis
-    /// scaled to [0, 1] (the "triangle" or knee criterion). The curvature by finite differences that this replaces was
-    /// decided by rounding on the flat and vertical branches, where neighbouring points barely differ (on a Q trade-off it
-    /// moved the choice from damping 10 to 0.1 for a change in the third decimal of the residual). Of points equally far,
-    /// the most regularised is taken.
+    /// Index of the L-curve corner: the point farthest from the chord between the two ends of (log |r|, log |x|) (the
+    /// "triangle" or knee criterion). The curvature by finite differences that this replaces was decided by rounding on the
+    /// flat and vertical branches, where neighbouring points barely differ (on a Q trade-off it moved the choice from damping
+    /// 10 to 0.1 for a change in the third decimal of the residual). Of points equally far, the most regularised is taken.
+    ///
+    /// Both axes keep the same scale, as in Hansen's L-curve: a corner balances a relative change of the misfit against the
+    /// same relative change of the model norm. Stretching each axis to [0, 1] on its own, as this did before, made a misfit
+    /// that hardly changes look as steep as a model norm that falls a thousandfold, and moved the corner far onto the
+    /// over-damped branch: on central Italy picks from catalogue locations the misfit changed by 16 % over dampings 1-500
+    /// and the model norm by 600 times, and the stretched corner was damping 200 (a prior spread of 0.5 % per node), where
+    /// the L-curve turns at 10.
     /// </summary>
     public static int Corner(IReadOnlyList<(double Residual, double Model)> curve)
     {
         if (curve.Count < 3) return curve.Count - 1;
         var x = curve.Select(c => Math.Log(Math.Max(1e-300, c.Residual))).ToArray();
         var y = curve.Select(c => Math.Log(Math.Max(1e-300, c.Model))).ToArray();
-        double x0 = x.Min(), y0 = y.Min(), sx = x.Max() - x0, sy = y.Max() - y0;
-        if (!(sx > 0)) sx = 1;
-        if (!(sy > 0)) sy = 1;
-        for (var i = 0; i < x.Length; i++) { x[i] = (x[i] - x0) / sx; y[i] = (y[i] - y0) / sy; }
         double ax = x[0], ay = y[0], bx = x[^1], by = y[^1];
         var chord = Math.Sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
         if (!(chord > 0)) return curve.Count - 1;
-        var best = 0;
+        double Signed(double px, double py) => ((bx - ax) * (ay - py) - (ax - px) * (by - ay)) / chord;
+        // Only a bend towards small misfit and small norm is an L-curve corner. Far into the over-damped branch the misfit
+        // stops growing (it tends to the misfit of no model at all) while the norm keeps falling: the curve turns vertical
+        // again, bending away from the origin, and that bend can lie farther from the chord than the real corner.
+        var side = Math.Sign(Signed(Math.Min(ax, bx), Math.Min(ay, by)));
+        var best = -1;
         var bestD = double.NegativeInfinity;
         for (var i = 0; i < x.Length; i++)
         {
-            var d = Math.Abs((bx - ax) * (ay - y[i]) - (ax - x[i]) * (by - ay)) / chord;
+            var d = side * Signed(x[i], y[i]);
+            if (double.IsFinite(d) && d > 0 && d >= bestD - 1e-12) { bestD = d; best = i; }
+        }
+        if (best >= 0) return best;
+        // No bend towards the origin (a straight or wholly concave curve): the farthest point either side, as before.
+        bestD = double.NegativeInfinity;
+        best = 0;
+        for (var i = 0; i < x.Length; i++)
+        {
+            var d = Math.Abs(Signed(x[i], y[i]));
             if (double.IsFinite(d) && d >= bestD - 1e-12) { bestD = d; best = i; }
         }
         return best;
@@ -752,6 +848,15 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
     // ---- Double difference ----
 
     private List<DifferentialTime>? _differential;
+
+    /// <summary>
+    /// Relative regularisation: the typical norm of the data columns of the P and of the S (or Vp/Vs) parameters, taken
+    /// from the first system of a run and kept, so that the regularisation does not change as rays and rejections do.
+    /// </summary>
+    private (double P, double S)? _regularisationScale;
+
+    /// <summary>The scales the relative damping and smoothing were multiplied by in the last run (1, 1 for absolute weights).</summary>
+    public (double P, double S) RegularisationScale => _regularisationScale ?? (1, 1);
 
     /// <summary>A differential time in use: its rays, residual and weight.</summary>
     private sealed record DifferentialRow(DifferentialTime Time, RayRow RowA, RayRow RowB, double Residual, double Weight);
@@ -901,6 +1006,8 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
                 for (var q = 0; q < cs.Length; q++) Add(off + cs.Span[q], v * ws.Span[q]);
             }
             var ev = data.Events[a.Event];
+            var rn = r.SensitivityNodes;
+            var rl = r.SlownessDerivative;
             if (a.Phase == Phase.P)
             {
                 if (offP >= 0 && s.InvertP)
@@ -924,21 +1031,21 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
             {
                 var h = offH + 4 * a.Event;
                 Add(h, 1);
-                if (!ev.Outside) { Add(h + 1, r.Ge); Add(h + 2, r.Gn); Add(h + 3, r.Gz); }
+                if (!ev.Outside && !ev.PositionFixed) { Add(h + 1, r.Ge); Add(h + 2, r.Gn); Add(h + 3, r.Gz); }
             }
         }
-        // Entries below 0.1 ms per unit fractional slowness are left out: in a differential row the
+        // Entries below 0.1 ms per unit fractional slowness are left out only in differential rows: the
         // two rays share most of their path and cancel there, leaving values far below any pick error.
-        static (int[] Cols, double[] Vals) Packed(Dictionary<int, double> acc)
+        static (int[] Cols, double[] Vals) Packed(Dictionary<int, double> acc, double minMagnitude)
         {
-            var keys = acc.Where(x => Math.Abs(x.Value) >= 1e-4).Select(x => x.Key).ToArray();
+            var keys = acc.Where(x => x.Value != 0 && Math.Abs(x.Value) >= minMagnitude).Select(x => x.Key).ToArray();
             Array.Sort(keys);
             return (keys, keys.Select(k => acc[k]).ToArray());
         }
         // Rows are formed in parallel and added in order, so the system is the same on any number of
         // threads; in blocks, so the formed rows waiting to be added never hold more than a block.
         const int block = 32768;
-        void AddRows(int count, Action<int, Dictionary<int, double>> form, Action<int, int[], double[]> add)
+        void AddRows(int count, Action<int, Dictionary<int, double>> form, Action<int, int[], double[]> add, double minMagnitude = 0)
         {
             var packed = new (int[] Cols, double[] Vals)[Math.Min(block, count)];
             for (var start = 0; start < count; start += block)
@@ -948,7 +1055,7 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
                 {
                     acc.Clear();
                     form(start + i, acc);
-                    packed[i] = Packed(acc);
+                    packed[i] = Packed(acc, minMagnitude);
                     return acc;
                 }, _ => { });
                 for (var i = 0; i < len; i++)
@@ -957,27 +1064,49 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
             }
         }
         var used = rows.Where(r => !data.Arrivals[r.Arrival].Rejected).ToArray();
+        // Relative regularisation: the squared norm of every velocity column over the absolute times, each weighted by
+        // 1/sigma (not by the weight of the absolute times in a double-difference set, which changes between sets).
+        var relative = s.RegularisationUnits == RegularisationUnits.RelativeToData;
+        var columnNorm2 = relative && _regularisationScale == null ? new double[col] : null;
+        void Accumulate(int i, int[] cs, double[] vs)
+        {
+            if (columnNorm2 == null) return;
+            var w = 1 / data.Arrivals[used[i].Arrival].Sigma;
+            for (var q = 0; q < cs.Length; q++) columnNorm2[cs[q]] += vs[q] * vs[q] * w * w;
+        }
+        void Form(int i, Dictionary<int, double> acc)
+        {
+            var r = used[i];
+            var a = data.Arrivals[r.Arrival];
+            Terms(r, a, 1, acc);
+            var cOff = a.Phase == Phase.P ? offCP : offCS;
+            if (cOff >= 0) acc[cOff + a.Station] = acc.GetValueOrDefault(cOff + a.Station) + 1;
+        }
         if (absoluteWeight > 0)
-            AddRows(used.Length, (i, acc) =>
-            {
-                var r = used[i];
-                var a = data.Arrivals[r.Arrival];
-                Terms(r, a, 1, acc);
-                var cOff = a.Phase == Phase.P ? offCP : offCS;
-                if (cOff >= 0) acc[cOff + a.Station] = acc.GetValueOrDefault(cOff + a.Station) + 1;
-            }, (i, cols, vals) =>
+            AddRows(used.Length, Form, (i, cols, vals) =>
             {
                 var a = data.Arrivals[used[i].Arrival];
+                Accumulate(i, cols, vals);
                 b.AddRow(cols, vals, a.Residual, absoluteWeight / a.Sigma);
                 rowArrival.Add(used[i].Arrival);
             });
+        else if (columnNorm2 != null) AddRows(used.Length, Form, Accumulate);
         var dataRows = b.RowCount;
+        if (columnNorm2 != null)
+        {
+            double Scale(int off) => off < 0 ? 1 : Regularization.TypicalColumnNorm(columnNorm2.Skip(off).Take(n));
+            _regularisationScale = (Scale(offP), Scale(offS));
+            log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Regularisation relative to the data: a typical sampled {(s.Layered ? "layer" : "node")} has a data column of norm {_regularisationScale.Value.P:0.###} (P){(offS >= 0 ? $", {_regularisationScale.Value.S:0.###} ({(vpvs ? "Vp/Vs" : "S")})" : "")}; damping and smoothing are multiplied by it."));
+        }
+        double scaleP = relative ? RegularisationScale.P : 1, scaleS = relative ? RegularisationScale.S : 1;
 
         // Regularisation.
         // A layer column stands for every node of the layer: the same penalty as the 3-D model
         // constrained to layers is the node penalty times √(nodes per layer). Without this a layered
         // inversion is in effect undamped.
-        var regScale = s.Layered ? Math.Sqrt(Grid.Nx * Grid.Ny) : 1;
+        // (Relative to the data, the norm of a layer's column already holds that factor.)
+        var regScale = s.Layered && !relative ? Math.Sqrt(Grid.Nx * Grid.Ny) : 1;
         damping *= regScale;
         smoothing *= regScale;
         var mesh = s.Layered ? null : _mesh;
@@ -997,12 +1126,12 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
         }
         if (offP >= 0)
         {
-            Damp(offP, 1);
-            Smooth(offP, sP.Select((x, i) => x / sRefP[i] - 1).ToArray(), 1);
+            Damp(offP, scaleP);
+            Smooth(offP, sP.Select((x, i) => x / sRefP[i] - 1).ToArray(), scaleP);
         }
         if (offS >= 0)
         {
-            var f = s.SRegularisationFactor > 0 ? s.SRegularisationFactor : 1;
+            var f = (s.SRegularisationFactor > 0 ? s.SRegularisationFactor : 1) * scaleS;
             Damp(offS, f);
             Smooth(offS, vpvs ? kCur.Select((x, i) => x / kRef[i] - 1).ToArray() : sS.Select((x, i) => x / sRefS[i] - 1).ToArray(), f);
         }
@@ -1024,7 +1153,7 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
                 var d = differential[i];
                 Terms(d.RowA, data.Arrivals[d.Time.ArrivalA], 1, acc);
                 Terms(d.RowB, data.Arrivals[d.Time.ArrivalB], -1, acc);
-            }, (i, cols, vals) => b.AddRow(cols, vals, differential[i].Residual, differential[i].Weight));
+            }, (i, cols, vals) => b.AddRow(cols, vals, differential[i].Residual, differential[i].Weight), minMagnitude: 1e-4);
         var differentialRows = b.RowCount - ddFirst;
         var (g, rhs) = b.Build();
         return (g, rhs, new MatrixLayout(offP, offS, offH, offCP, offCS, n, dataRows, rowArrival.ToArray())
@@ -1034,26 +1163,24 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
     }
 
     /// <summary>
-    /// Step-length control: the whole update (velocities, hypocentres and station terms alike, so
-    /// its direction is kept) is scaled down when a velocity column would move more than
-    /// <see cref="TomographySettings.MaxSlownessStep"/>. Returns the step to apply and its scale.
+    /// Step-length control (<see cref="StepLimiter"/>): the update is scaled so that the
+    /// <see cref="TomographySettings.StepLimitQuantile"/> quantile of the velocity changes moves at most
+    /// <see cref="TomographySettings.MaxSlownessStep"/>, and the columns still beyond it are clipped. Returns the
+    /// step to apply, its scale and the clipped columns.
     /// </summary>
-    private (double[] Step, double Scale) Capped(double[] x, MatrixLayout l)
+    private (double[] Step, double Scale, int Clipped) Capped(double[] x, MatrixLayout l)
     {
+        var blocks = new[] { l.VelocityPOffset, l.VelocitySOffset }.Where(o => o >= 0).Select(o => (o, l.NodeCount)).ToArray();
+        if (_lattice == null) return StepLimiter.Limit(x, blocks, Settings.MaxSlownessStep, Settings.StepLimitQuantile);
+        // On a lattice the limit is on what the nodes receive: a parameter reaching the grid with a small
+        // weight may take a large value without changing any node much. The whole update is scaled by the
+        // largest node change (no clipping of single parameters).
         double largest = 0;
-        foreach (var off in new[] { l.VelocityPOffset, l.VelocitySOffset })
-        {
-            if (off < 0) continue;
-            // On a lattice the limit is on what the nodes receive: a parameter reaching the grid
-            // with a small weight may take a large value without changing any node much.
-            if (_lattice != null)
-                foreach (var v in NodeUpdate(x, off, l)) largest = Math.Max(largest, Math.Abs(v));
-            else
-                for (var c = 0; c < l.NodeCount; c++) largest = Math.Max(largest, Math.Abs(x[off + c]));
-        }
-        if (Settings.MaxSlownessStep <= 0 || largest <= Settings.MaxSlownessStep) return (x, 1);
+        foreach (var (off, _) in blocks)
+            foreach (var v in NodeUpdate(x, off, l)) largest = Math.Max(largest, Math.Abs(v));
+        if (Settings.MaxSlownessStep <= 0 || largest <= Settings.MaxSlownessStep) return (x, 1, 0);
         var f = Settings.MaxSlownessStep / largest;
-        return (x.Select(v => v * f).ToArray(), f);
+        return (x.Select(v => v * f).ToArray(), f, 0);
     }
 
     private void ApplyUpdate(ObservationSet data, double[] x, MatrixLayout l, double[] sP, double[] sS,
@@ -1099,7 +1226,7 @@ public sealed class TravelTimeTomography(SphericalGrid grid, TomographySettings 
                 if (ev.Fixed) continue;
                 var h = l.HypoOffset + 4 * e;
                 ev.T0 += x[h];
-                if (ev.Outside) continue;
+                if (ev.Outside || ev.PositionFixed) continue;
                 var de = x[h + 1];
                 var dn = x[h + 2];
                 var dist = Math.Sqrt(de * de + dn * dn);

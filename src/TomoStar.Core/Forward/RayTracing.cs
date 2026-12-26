@@ -75,6 +75,7 @@ public static class RayTracing
         var g = table.Grid;
         var h = table.Header;
         var station = GeoMath.ToCartesian(h.Lon, h.Lat, Math.Clamp(h.DepthKm, g.DepthKm[0], g.DepthKm[^1]));
+        var sourceCell = g.Fractional(h.Lon, h.Lat, Math.Clamp(h.DepthKm, g.DepthKm[0], g.DepthKm[^1]));
         var p = GeoMath.ToCartesian(lon, lat, depthKm);
         var lons = new List<double> { lon };
         var lats = new List<double> { lat };
@@ -88,6 +89,13 @@ public static class RayTracing
         {
             if ((p - station).Length <= 1.5 * stepKm) break;
             var gp = GeoMath.FromCartesian(p);
+            var cell = g.Fractional(gp.Lon, gp.Lat, gp.DepthKm);
+            // The interpolated field has its minimum at a node, not necessarily at the
+            // off-node station. On an anisotropic grid this minimum can be farther away
+            // than the integration step. Finish inside the analytically seeded source
+            // neighbourhood and connect to the actual station, rather than stalling there.
+            if (Math.Abs(cell.Fx - sourceCell.Fx) <= 1 && Math.Abs(cell.Fy - sourceCell.Fy) <= 1
+                && Math.Abs(cell.Fz - sourceCell.Fz) <= 1) break;
             var (ge, gn, gz) = table.Gradient(gp.Lon, gp.Lat, gp.DepthKm);
             if (!double.IsFinite(ge) || !double.IsFinite(gn) || !double.IsFinite(gz)) return null;
             var (e, nn, up) = GeoMath.LocalFrame(gp.Lon, gp.Lat);

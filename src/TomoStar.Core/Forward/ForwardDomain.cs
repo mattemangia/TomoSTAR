@@ -112,10 +112,18 @@ public sealed class ForwardDomain
     /// the layer mean of vp/vs) outside.
     /// </summary>
     public static ForwardDomain For(SphericalGrid grid, int refinement, bool hasOutside, IEnumerable<(double Lon, double Lat, double DepthKm)> points,
-        VelocityModel1D? background, double[] vp, double[] vs, Action<string>? log = null) =>
-        hasOutside
+        VelocityModel1D? background, double[] vp, double[] vs, Action<string>? log = null, double minimumBottomDepthKm = 0)
+    {
+        if (minimumBottomDepthKm > grid.Definition.MaxDepthKm)
+        {
+            var d = grid.Definition;
+            points = points.Append((0.5 * (d.MinLon + d.MaxLon), 0.5 * (d.MinLat + d.MaxLat), minimumBottomDepthKm));
+            hasOutside = true;
+        }
+        return hasOutside
             ? Covering(grid.Definition, refinement, points, background ?? LayerMean(grid, vp, vs), log: log)
             : Refined(grid.Definition, refinement);
+    }
 
     /// <summary>
     /// A 1-D background from a model on the inversion grid: the mean of each depth level, constant

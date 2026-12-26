@@ -24,6 +24,8 @@ public sealed class TravelTimeTableHeader
     public string ModelKey { get; set; } = "";
 
     public string Solver { get; set; } = "";
+
+    public bool HasEikonalStencil { get; set; }
 }
 
 /// <summary>
@@ -54,9 +56,12 @@ public sealed class TravelTimeTable : IDisposable
     public TravelTimeTableHeader Header { get; }
     public SphericalGrid Grid { get; }
 
-    public static void Write(string path, TravelTimeTableHeader header, ReadOnlySpan<double> times)
+    public static void Write(string path, TravelTimeTableHeader header, ReadOnlySpan<double> times, ReadOnlySpan<ushort> stencil = default)
     {
-        var tmp = path + ".tmp";
+        if (!stencil.IsEmpty && stencil.Length != times.Length) throw new ArgumentException("Stencil and field differ in size.");
+        header.HasEikonalStencil = !stencil.IsEmpty;
+        // A temporary file of its own: two jobs may compute the same table at once.
+        var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
         using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
         {
             var json = JsonSerializer.SerializeToUtf8Bytes(header, TomoJson.Options);
@@ -72,6 +77,13 @@ public sealed class TravelTimeTable : IDisposable
             {
                 BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(o), double.IsFinite(t) ? (float)t : float.PositiveInfinity);
                 o += 4;
+                if (o == buf.Length) { fs.Write(buf); o = 0; }
+            }
+            if (o > 0) fs.Write(buf, 0, o);
+            o = 0;
+            foreach (var code in stencil)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(o), code); o += 2;
                 if (o == buf.Length) { fs.Write(buf); o = 0; }
             }
             if (o > 0) fs.Write(buf, 0, o);
@@ -112,6 +124,10 @@ public sealed class TravelTimeTable : IDisposable
 
     public float Node(int index) => _view.ReadSingle(_offset + 4L * index);
 
+    public ushort EikonalStencil(int index) => Header.HasEikonalStencil
+        ? _view.ReadUInt16(_offset + 4L * Grid.Count + 2L * index)
+        : throw new InvalidOperationException("This travel-time table has no recorded eikonal stencil.");
+
     /// <summary>Travel time from a point to the station, s (trilinear; clamped to the grid).</summary>
     public double Time(double lon, double lat, double depthKm)
     {
@@ -133,6 +149,20 @@ public sealed class TravelTimeTable : IDisposable
             t += v * w[n];
         }
         return t;
+    }
+
+    /// <summary>Derivative of the stored trilinear interpolant, for a consistent hypocentre Jacobian.</summary>
+    public (double DtDe, double DtDn, double DtDz) InterpolantGradient(double lon, double lat, double depthKm)
+    {
+        var (fx, fy, fz) = Grid.Fractional(lon, lat, depthKm);
+        fx = Math.Clamp(fx, 0, Grid.Nx - 1); fy = Math.Clamp(fy, 0, Grid.Ny - 1); fz = Math.Clamp(fz, 0, Grid.Nz - 1);
+        var i = Math.Min((int)fx, Grid.Nx - 2); var j = Math.Min((int)fy, Grid.Ny - 2); var k = Math.Min((int)fz, Grid.Nz - 2);
+        var tx = TimeFractional(i + 1, fy, fz) - TimeFractional(i, fy, fz);
+        var ty = TimeFractional(fx, j + 1, fz) - TimeFractional(fx, j, fz);
+        var tz = TimeFractional(fx, fy, k + 1) - TimeFractional(fx, fy, k);
+        var radius = GeoMath.EarthRadiusKm - depthKm;
+        return (tx / (radius * Math.Cos(lat * GeoMath.Deg2Rad) * Grid.DLonRad),
+            ty / (radius * Grid.DLatRad), tz / Grid.DDepthKm);
     }
 
     /// <summary>
@@ -176,10 +206,13 @@ public sealed class ForwardModel
     public string Key(Phase phase)
     {
         var s = Slowness(phase);
-        var bytes = new byte[s.Length * 8];
-        Buffer.BlockCopy(s, 0, bytes, 0, bytes.Length);
-        var def = JsonSerializer.SerializeToUtf8Bytes(Grid.Definition, TomoJson.Options);
-        return Convert.ToHexString(SHA256.HashData([.. bytes, .. def]))[..32];
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        // Source quadrature is part of the discretisation: tables from the old endpoint
+        // approximation must not be reused after correcting its interface minima.
+        hash.AppendData("point-source-integrated-v1|cpu-upwind-stencil-stable-v2"u8);
+        hash.AppendData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(s.AsSpan()));
+        hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(Grid.Definition, TomoJson.Options));
+        return Convert.ToHexString(hash.GetHashAndReset())[..32];
     }
 
     /// <summary>Forward model from a 1-D model.</summary>
@@ -263,8 +296,10 @@ public sealed class TravelTimeTableSet : IDisposable
 
     public static TravelTimeTableSet Build(
         ForwardModel model, IReadOnlyList<TableSource> sources, IReadOnlyList<Phase> phases, string folder,
-        EikonalOpenCl? gpu, IProgress<(double, string)>? progress = null, Action<string>? log = null, CancellationToken ct = default)
+        EikonalOpenCl? gpu, IProgress<(double, string)>? progress = null, Action<string>? log = null, CancellationToken ct = default,
+        bool requireEikonalStencil = false)
     {
+        if (requireEikonalStencil) gpu = null;
         Directory.CreateDirectory(folder);
         var set = new TravelTimeTableSet(folder);
         var jobs = new List<(TableSource Src, Phase Phase, string Path, string Key)>();
@@ -273,15 +308,18 @@ public sealed class TravelTimeTableSet : IDisposable
             var key = model.Key(phase);
             foreach (var s in sources)
             {
-                var path = System.IO.Path.Combine(folder, $"{Safe(s.StationId)}.{phase}.qttb");
+                var path = TablePath(folder, s, phase, key, requireEikonalStencil);
                 var h = TravelTimeTable.ReadHeader(path);
-                if (h != null && h.ModelKey == key && Math.Abs(h.Lon - s.Lon) < 1e-9 && Math.Abs(h.Lat - s.Lat) < 1e-9
+                if (h != null && h.ModelKey == key && (!requireEikonalStencil || h.HasEikonalStencil) && Math.Abs(h.Lon - s.Lon) < 1e-9 && Math.Abs(h.Lat - s.Lat) < 1e-9
                     && Math.Abs(h.DepthKm - s.DepthKm) < 1e-9) continue; // reuse: same model, same station
                 jobs.Add((s, phase, path, key));
             }
         }
         var total = Math.Max(1, jobs.Count);
         log?.Invoke($"Travel-time tables: {jobs.Count} to compute, {sources.Count * phases.Count - jobs.Count} reused.");
+        // The tables of other models that will be pruned below go now, before the new ones are written, so the old and
+        // the new set are not on disk together (two sets of a large forward grid can fill it).
+        foreach (var job in jobs) Prune(folder, job.Src, job.Phase, job.Path);
         if (jobs.Count > 0)
         {
             if (MpiSession.Current is { CanDispatch: true } mpi)
@@ -291,20 +329,60 @@ public sealed class TravelTimeTableSet : IDisposable
                 mpi.Dispatch(new MpiSession.Request
                 {
                     Kind = "tables", Grid = model.Grid.Definition, P = model.SlownessP, S = model.SlownessS,
-                    Sources = sources.ToList(), Phases = phases.ToList(), Folder = Path.GetFullPath(folder), UseGpu = gpu != null
+                    Sources = sources.ToList(), Phases = phases.ToList(), Folder = Path.GetFullPath(folder), UseGpu = gpu != null,
+                    ConsistentSensitivities = requireEikonalStencil
                 });
                 ct.ThrowIfCancellationRequested();
             }
-            else Compute(model, jobs, gpu, total, progress, log, ct);
+            else Compute(model, jobs, gpu, total, progress, log, ct, requireEikonalStencil);
         }
 
         foreach (var phase in phases)
-        foreach (var s in sources)
         {
-            var path = System.IO.Path.Combine(folder, $"{Safe(s.StationId)}.{phase}.qttb");
-            if (File.Exists(path)) set._tables[(s.StationId.ToUpperInvariant(), phase)] = TravelTimeTable.Open(path);
+            var key = model.Key(phase);
+            foreach (var s in sources)
+            {
+                var path = TablePath(folder, s, phase, key, requireEikonalStencil);
+                if (File.Exists(path)) set._tables[(s.StationId.ToUpperInvariant(), phase)] = TravelTimeTable.Open(path);
+                Prune(folder, s, phase, path);
+            }
         }
         return set;
+    }
+
+    /// <summary>
+    /// The file of a table, named by the model and the station position as well as the station:
+    /// a table in another model goes to another file instead of over one that may be open (on
+    /// Windows a mapped file cannot be replaced: "access to the path is denied").
+    /// </summary>
+    private static string TablePath(string folder, TableSource s, Phase phase, string modelKey, bool withStencil)
+    {
+        var id = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{modelKey}|{s.Lon:R}|{s.Lat:R}|{s.DepthKm:R}|{(withStencil ? "cpu-stencil" : "field")}");
+        var tag = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)))[..12];
+        return System.IO.Path.Combine(folder, $"{Safe(s.StationId)}.{phase}.{tag}.qttb");
+    }
+
+    /// <summary>Tables of the station and phase kept besides the current one (other models, recent first): <see cref="ComputeSettings.TableVariantsKept"/>.</summary>
+    private static int KeptVariants => ComputeSettings.TableVariantsKept;
+
+    /// <summary>
+    /// Removes the older tables of a station and phase (other models, and the files named before
+    /// the model was in the name), so the cache does not grow with every model. Best effort: a file
+    /// still open elsewhere stays until a later build.
+    /// </summary>
+    private static void Prune(string folder, TableSource s, Phase phase, string current)
+    {
+        var prefix = $"{Safe(s.StationId)}.{phase}.";
+        var pattern = new System.Text.RegularExpressions.Regex("^" + System.Text.RegularExpressions.Regex.Escape(prefix) + "(?:[0-9A-F]{12}\\.)?qttb$");
+        try
+        {
+            var stale = new DirectoryInfo(folder).EnumerateFiles(prefix + "*qttb")
+                .Where(f => pattern.IsMatch(f.Name) && !string.Equals(f.FullName, System.IO.Path.GetFullPath(current), StringComparison.Ordinal))
+                .OrderByDescending(f => f.LastWriteTimeUtc).Skip(KeptVariants);
+            foreach (var f in stale)
+                try { f.Delete(); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     /// <summary>
@@ -314,7 +392,7 @@ public sealed class TravelTimeTableSet : IDisposable
     /// Whatever the device declines goes to the CPU.
     /// </summary>
     private static void Compute(ForwardModel model, List<(TableSource Src, Phase Phase, string Path, string Key)> jobs, EikonalOpenCl? gpu,
-        int total, IProgress<(double, string)>? progress, Action<string>? log, CancellationToken ct)
+        int total, IProgress<(double, string)>? progress, Action<string>? log, CancellationToken ct, bool requireEikonalStencil)
     {
         jobs.Sort((x, y) => x.Phase.CompareTo(y.Phase));
         var gate = new object();
@@ -333,8 +411,12 @@ public sealed class TravelTimeTableSet : IDisposable
         {
             var s = model.Slowness(job.Phase);
             var seeds = SphericalEikonal.PointSource(model.Grid, s, job.Src.Lon, job.Src.Lat, job.Src.DepthKm);
-            var times = SphericalEikonal.Solve(model.Metric, s, seeds, ct);
-            WriteTable(job, model, times, "fast marching (CPU)");
+            if (requireEikonalStencil)
+            {
+                var (field, stencil) = SphericalEikonal.SolveWithStencil(model.Metric, s, seeds, ct);
+                WriteTable(job, model, field, "fast marching (CPU)", stencil);
+            }
+            else WriteTable(job, model, SphericalEikonal.Solve(model.Metric, s, seeds, ct), "fast marching (CPU)");
             Done(1);
         }
 
@@ -411,13 +493,13 @@ public sealed class TravelTimeTableSet : IDisposable
             log?.Invoke($"Travel-time tables: {onDevice} on OpenCL, {jobs.Count - onDevice} on CPU, in {clock.Elapsed.TotalSeconds:F0} s.");
     }
 
-    private static void WriteTable((TableSource Src, Phase Phase, string Path, string Key) job, ForwardModel model, ReadOnlySpan<double> times, string solver)
+    private static void WriteTable((TableSource Src, Phase Phase, string Path, string Key) job, ForwardModel model, ReadOnlySpan<double> times, string solver, ReadOnlySpan<ushort> stencil = default)
     {
         TravelTimeTable.Write(job.Path, new TravelTimeTableHeader
         {
             StationId = job.Src.StationId, Phase = job.Phase, Lon = job.Src.Lon, Lat = job.Src.Lat, DepthKm = job.Src.DepthKm,
             Grid = model.Grid.Definition, ModelKey = job.Key, Solver = solver
-        }, times);
+        }, times, stencil);
     }
 
     private static string Safe(string s) => new(s.Select(c => char.IsLetterOrDigit(c) || c is '.' or '_' or '-' ? c : '_').ToArray());

@@ -28,6 +28,9 @@ public sealed class EventState
     /// </summary>
     public bool Outside { get; set; }
 
+    /// <summary>Keep catalogue coordinates while still estimating an origin-time correction.</summary>
+    public bool PositionFixed { get; set; }
+
     public EventState Clone() => (EventState)MemberwiseClone();
 }
 
@@ -124,7 +127,8 @@ public sealed class ObservationSet
     /// <paramref name="minPhasesPerEvent"/> arrivals are left out.
     /// </summary>
     public static ObservationSet FromCatalogue(Catalogue catalogue, SphericalGrid grid, bool includeP, bool includeS, int minPhasesPerEvent = 4,
-        OutsideData outside = OutsideData.Exclude, AutomaticPicks automatic = AutomaticPicks.IfFewAnalystPicks)
+        OutsideData outside = OutsideData.Exclude, AutomaticPicks automatic = AutomaticPicks.IfFewAnalystPicks,
+        bool fixSparsePositions = false)
     {
         var set = new ObservationSet();
         set.Warnings.AddRange(catalogue.Warnings);
@@ -169,7 +173,7 @@ public sealed class ObservationSet
             }
             if (usable.Count < minPhasesPerEvent) { fewPhases++; continue; }
             var ei = set.Events.Count;
-            set.Events.Add(new EventState { Id = ev.Id, Lon = ev.Lon, Lat = ev.Lat, DepthKm = ev.DepthKm, Reference = ev.OriginTime, Outside = !evInside, Fixed = ev.Fixed });
+            set.Events.Add(new EventState { Id = ev.Id, Lon = ev.Lon, Lat = ev.Lat, DepthKm = ev.DepthKm, Reference = ev.OriginTime, Outside = !evInside, Fixed = ev.Fixed, PositionFixed = fixSparsePositions && usable.Count < 4 });
             // One arrival per station and phase (already reduced by PickSelection.Best).
             foreach (var (pick, station) in usable)
                 set.Arrivals.Add(new Observation
@@ -180,6 +184,8 @@ public sealed class ObservationSet
                 });
         }
         if (unknownStations.Count > 0) set.Warnings.Add($"{unknownStations.Count} stations with picks are missing from the station list and their picks were left out: {string.Join(", ", unknownStations.Take(10))}{(unknownStations.Count > 10 ? ", ..." : "")}");
+        var fixedSparse = set.Events.Count(e => e.PositionFixed && !e.Outside);
+        if (fixedSparse > 0) set.Warnings.Add($"{fixedSparse} events have fewer than four usable phases: catalogue positions are fixed, origin times remain estimated.");
         if (outsideEvents > 0) set.Warnings.Add($"{outsideEvents} events lie outside the grid and were left out.");
         if (outsideStations.Count > 0) set.Warnings.Add($"{outsideStations.Count} stations lie outside the grid and were left out: {string.Join(", ", outsideStations.Take(10))}{(outsideStations.Count > 10 ? ", ..." : "")}");
         if (missed > 0) set.Warnings.Add($"{missed} picks between an event and a station outside the grid have a path that does not cross it and were left out.");
@@ -256,6 +262,27 @@ public enum SmoothingMethod
 /// <summary>Regularisation rows shared by the velocity and the attenuation tomography.</summary>
 public static class Regularization
 {
+    /// <summary>
+    /// The norm of a typical data column, for regularisation relative to the data: the columns sorted by norm, the one at
+    /// which half of the total squared sensitivity (sum |column|^2) is held by better sampled columns. A plain median would
+    /// follow the many barely touched nodes at the fringe of the rays, and so change with the extent of the grid (on central
+    /// Italy: a regional 10 km grid, most of it fringe, had a smaller median than a 2 km grid over the sequence); this one
+    /// follows the nodes where the data are. <paramref name="squaredNorms"/>: |column|^2 of each parameter (zeros ignored).
+    /// </summary>
+    public static double TypicalColumnNorm(IEnumerable<double> squaredNorms)
+    {
+        var sorted = squaredNorms.Where(x => x > 0 && double.IsFinite(x)).OrderByDescending(x => x).ToArray();
+        if (sorted.Length == 0) return 1;
+        var half = 0.5 * sorted.Sum();
+        double sum = 0;
+        foreach (var x in sorted)
+        {
+            sum += x;
+            if (sum >= half) return Math.Sqrt(x);
+        }
+        return Math.Sqrt(sorted[^1]);
+    }
+
     /// <summary>
     /// Roughness rows of the chosen <paramref name="method"/> on a node grid block (see
     /// <see cref="AddLaplacian"/> for the conventions). For the reweighted methods the weights

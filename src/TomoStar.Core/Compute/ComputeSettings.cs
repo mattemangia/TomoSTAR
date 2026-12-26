@@ -15,5 +15,18 @@ public static class ComputeSettings
 
     public static int Threads => MaxThreads > 0 ? Math.Min(MaxThreads, Environment.ProcessorCount) : Environment.ProcessorCount;
 
+    private static int _tableVariantsKept;
+
+    /// <summary>
+    /// Travel-time tables of other models kept on disk for each station and phase besides those of the current model
+    /// (most recent first). 0, the default, keeps only the tables in use: an iterative inversion never reuses the tables
+    /// of its earlier models, and on a large forward grid each spare set takes gigabytes.
+    /// </summary>
+    public static int TableVariantsKept
+    {
+        get => _tableVariantsKept;
+        set => _tableVariantsKept = Math.Max(0, value);
+    }
+
     public static ParallelOptions Options(CancellationToken ct = default) => new() { CancellationToken = ct, MaxDegreeOfParallelism = Threads };
 }

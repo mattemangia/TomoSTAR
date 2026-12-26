@@ -123,10 +123,13 @@ public static class ParameterAdvisor
         var settings = new TomographySettings();
         // The data to parameter ratio decides how hard to regularise.
         var ratio = (double)(nP + nS) / Math.Max(1, nodes * (nS > 0 ? 2 : 1));
-        settings.DampingVelocity = ratio < 1 ? 50 : ratio < 5 ? 20 : 10;
-        settings.Smoothing = ratio < 1 ? 50 : ratio < 5 ? 20 : 10;
+        // Damping is the inverse of the prior spread of a node: 20 allows about 5 %, the size of the crustal anomalies
+        // sought. Few data per node are no reason to go further (50 allowed 2 % and flattened every model): the grid
+        // should be coarser instead, as the warning says.
+        settings.DampingVelocity = ratio < 5 ? 20 : 10;
+        settings.Smoothing = ratio < 5 ? 20 : 10;
         report.Add(new Advice("Damping / smoothing", string.Create(Inv, $"{settings.DampingVelocity} / {settings.Smoothing}"),
-            string.Create(Inv, $"{nP + nS} arrivals for {nodes} nodes per phase (ratio {ratio:0.0}); refine with 'tomostar lcurve' before the final run")));
+            string.Create(Inv, $"{nP + nS} arrivals for {nodes} nodes per phase (ratio {ratio:0.0}); refine with 'tomostar lcurve' before the final run. {DampingMeaning(settings.DampingVelocity)}")));
         if (ratio < 1) warnings.Add(string.Create(Inv, $"Fewer arrivals than model parameters (ratio {ratio:0.00}): coarsen the grid, use the adaptive grid, or add data."));
 
         if (nS == 0)
@@ -233,4 +236,24 @@ public static class ParameterAdvisor
         var n = m < 1.5 ? 1 : m < 2.25 ? 2 : m < 3.75 ? 2.5 : m < 7.5 ? 5 : 10;
         return n * e;
     }
+
+    /// <summary>"largest" or "smallest" when <paramref name="value"/> is an end of <paramref name="range"/> (with more than two values).</summary>
+    public static string? EdgeOfRange(double value, IReadOnlyCollection<double> range) =>
+        range.Count < 3 ? null : value >= range.Max() ? "largest" : value <= range.Min() ? "smallest" : null;
+
+    /// <summary>
+    /// What a damping means in the units of the system: the data rows are weighted by 1/sigma, the velocity unknowns are
+    /// fractional slowness changes, so damping lambda is the inverse of the spread a node may take a priori (Tikhonov as a
+    /// Gaussian prior): 20 -> 5 %, 200 -> 0.5 %, which no crustal anomaly fits in.
+    /// </summary>
+    public static string DampingMeaning(double damping, RegularisationUnits units = RegularisationUnits.Absolute) => !(damping > 0) ? "No damping."
+        : units == RegularisationUnits.RelativeToData
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Damping {damping:0.###} (relative to the data) leaves the well covered nodes (those holding half of the data's sensitivity) at least {100 / (1 + damping * damping):0} % of what their data alone would give them, and less to the others; the smoothing restrains further.")
+            : string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Damping {damping:0.###} alone allows each node about {100 / damping:0.##} % from the starting model (1/damping, with the data weighted by their pick uncertainties); the smoothing restrains it further.");
+
+    /// <summary>The dampings and smoothings the L-curve tries when they are relative to the data.</summary>
+    public static readonly double[] RelativeDampings = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
+    public static readonly double[] RelativeSmoothings = [0.05, 0.1, 0.2, 0.5, 1, 2];
 }

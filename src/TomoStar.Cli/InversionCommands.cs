@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Globalization;
+using System.Text.Json;
 using TomoStar.Core.Attenuation;
 using TomoStar.Core.Geo;
 using TomoStar.Core.IO;
@@ -19,7 +20,8 @@ public static class InversionCommands
     /// <summary>The arrivals of the catalogue on the grid, with the configuration's selection rules.</summary>
     private static ObservationSet Arrivals(CommandContext c, TomographySettings s, SphericalGrid g)
     {
-        var data = ObservationSet.FromCatalogue(c.Catalogue, g, s.InvertP, s.InvertS, c.Config.MinPhasesPerEvent, c.Config.OutsideData, c.Config.AutomaticPicks);
+        var data = ObservationSet.FromCatalogue(c.Catalogue, g, s.InvertP, s.InvertS, c.Config.MinPhasesPerEvent, c.Config.OutsideData, c.Config.AutomaticPicks,
+            fixSparsePositions: true);
         foreach (var w in data.Warnings) c.Log("Warning: " + w);
         if (data.Arrivals.Count == 0) throw new InvalidOperationException("No arrivals inside the grid: check the grid, the picks and MinPhasesPerEvent.");
         c.Log($"Inversion data: {data.Events.Count} events, {data.Stations.Count} stations, {data.Arrivals.Count(a => a.Phase == Phase.P)} P and {data.Arrivals.Count(a => a.Phase == Phase.S)} S arrivals.");
@@ -50,6 +52,10 @@ public static class InversionCommands
         if (c.Args.Double("damping") is { } d) s.DampingVelocity = d;
         if (c.Args.Double("smoothing") is { } sm) s.Smoothing = sm;
         var g = new SphericalGrid(c.Grid);
+        // Values given on the command line were not measured on the grid the configuration names.
+        if (c.Args.Double("damping") != null || c.Args.Double("smoothing") != null) s.RegularisationChosenOn = null;
+        if (!s.RegularisationFits(g.Definition))
+            c.Log("Warning: damping and smoothing were chosen by an L-curve on another node spacing; their weight against the data depends on it. Run 'tomostar lcurve' on this grid.");
         var (vp, vs, _) = c.Velocities();
         var data = Arrivals(c, s, g);
         var background = Wadati.ApplyStart(s, vp, vs, c.Model, data, c.Log);
@@ -106,8 +112,13 @@ public static class InversionCommands
     public static int LCurve(CommandContext c)
     {
         var kind = (c.Args.Get("kind") ?? "velocity").ToLowerInvariant();
-        var dampings = c.Args.Numbers("dampings") ?? c.Config.LCurve.Dampings;
-        var smoothings = c.Args.Numbers("smoothings") ?? c.Config.LCurve.Smoothings;
+        // Regularisation relative to the data has its own range of values: it replaces the default one, not one given.
+        var relative = kind is "velocity" or "v" or "vp" && c.Config.Tomography.RegularisationUnits == RegularisationUnits.RelativeToData;
+        var defaults = new LCurveConfig();
+        double[] Range(string option, double[] configured, double[] standard, double[] relativeRange) =>
+            c.Args.Numbers(option) ?? (relative && configured.SequenceEqual(standard) ? relativeRange : configured);
+        var dampings = Range("dampings", c.Config.LCurve.Dampings, defaults.Dampings, ParameterAdvisor.RelativeDampings);
+        var smoothings = Range("smoothings", c.Config.LCurve.Smoothings, defaults.Smoothings, ParameterAdvisor.RelativeSmoothings);
         var saveModels = c.Args.Flag("save-models") || c.Config.LCurve.SaveModels;
         var pairs = smoothings.SelectMany(sm => dampings.Select(d => (d, sm))).ToList();
         if (pairs.Count < 3) throw new UsageException("An L-curve needs at least three damping values.");
@@ -163,12 +174,22 @@ public static class InversionCommands
         }).ToList();
         foreach (var (sm, d) in corners) c.Log(string.Create(Inv, $"  smoothing {sm:G6}: L-curve corner at damping {d:G6}"));
         c.Log(string.Create(Inv, $"Recommended: damping {chosen.Damping:G6}, smoothing {chosen.Smoothing:G6}."));
+        if (ParameterAdvisor.EdgeOfRange(chosen.Damping, dampings) is { } dEdge)
+            c.Log($"Warning: the corner is at the {dEdge} damping tried; repeat the L-curve over a wider range before trusting it.");
+        if (ParameterAdvisor.EdgeOfRange(chosen.Smoothing, smoothings) is { } sEdge)
+            c.Log($"Warning: the corner is at the {sEdge} smoothing tried; repeat the L-curve over a wider range before trusting it.");
         RunWriter.SaveTradeOff(c.RunFolder, tool, summaries, variances, chosen, corners, settings, c.LogLines);
         Plots.LCurveSvg(Path.Combine(c.RunFolder, "lcurve.svg"), tool, summaries, chosen);
         if (c.Args.Get("update-config") is { } cfg)
         {
-            var (dPath, sPath) = kind.StartsWith('q') || kind == "attenuation" ? ("Attenuation.Damping", "Attenuation.Smoothing") : ("Tomography.DampingVelocity", "Tomography.Smoothing");
-            TomoConfig.UpdateFile(cfg, [(dPath, chosen.Damping), (sPath, chosen.Smoothing)]);
+            var q = kind.StartsWith('q') || kind == "attenuation";
+            var (dPath, sPath) = q ? ("Attenuation.Damping", "Attenuation.Smoothing") : ("Tomography.DampingVelocity", "Tomography.Smoothing");
+            // The velocity values go with their units and with the grid they were measured on.
+            TomoConfig.UpdateFile(cfg, [(dPath, chosen.Damping), (sPath, chosen.Smoothing)], q ? [] :
+            [
+                ("Tomography.RegularisationUnits", JsonSerializer.SerializeToNode(c.Config.Tomography.RegularisationUnits, TomoJson.Options)),
+                ("Tomography.RegularisationChosenOn", JsonSerializer.SerializeToNode(g.Definition, TomoJson.Options))
+            ]);
             c.Log($"Wrote the recommended damping and smoothing into {cfg}.");
         }
         c.Log($"Table lcurve.csv, figure lcurve.svg and summary.json in {c.RunFolder}.");

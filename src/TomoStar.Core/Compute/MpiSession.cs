@@ -51,6 +51,9 @@ public sealed class MpiSession : IDisposable
         public int KeepPoints { get; set; }
         public int Threads { get; set; }
         public bool UseGpu { get; set; }
+
+        /// <summary>Record the eikonal stencils and return the derivatives of the discrete travel times.</summary>
+        public bool ConsistentSensitivities { get; set; }
     }
     private sealed class Response
     {
@@ -98,7 +101,8 @@ public sealed class MpiSession : IDisposable
                 var grid = new SphericalGrid(request.Grid);
                 var model = new ForwardModel { Grid = grid, Metric = new GridMetric(grid), SlownessP = request.P, SlownessS = request.S };
                 using var tables = TravelTimeTableSet.Build(model,
-                    request.Sources.Where((_, i) => i % Size == Rank).ToList(), request.Phases, request.Folder, gpu);
+                    request.Sources.Where((_, i) => i % Size == Rank).ToList(), request.Phases, request.Folder, gpu,
+                    requireEikonalStencil: request.ConsistentSensitivities);
                 return new Response();
             }
             if (request.Kind != "rays") throw new InvalidOperationException("Unknown MPI request.");
@@ -110,7 +114,7 @@ public sealed class MpiSession : IDisposable
             data.Stations.AddRange(full.Stations);
             data.Arrivals.AddRange(indices.Select(i => full.Arrivals[i]));
             var rows = new RayKernels(new SphericalGrid(request.Grid), request.Domain!, request.Method,
-                Path.Combine(request.Folder, $"mpi-rank-{Rank}")).Compute(data, request.P, request.S, gpu, request.KeepPoints);
+                Path.Combine(request.Folder, $"mpi-rank-{Rank}"), null, request.ConsistentSensitivities).Compute(data, request.P, request.S, gpu, request.KeepPoints);
             return new Response { Rows = rows.Select(r => r with
             {
                 Arrival = indices[r.Arrival],

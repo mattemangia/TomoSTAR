@@ -18,7 +18,7 @@ namespace TomoStar.Cli;
 public sealed class LCurveConfig
 {
     public double[] Dampings { get; set; } = [1, 2, 5, 10, 20, 50, 100, 200, 500];
-    public double[] Smoothings { get; set; } = [5, 20, 80];
+    public double[] Smoothings { get; set; } = [2, 5, 10, 20, 50];
 
     /// <summary>Keep the model of every point as volumes (grouped as "L-curve" in QUIVER).</summary>
     public bool SaveModels { get; set; }
@@ -214,12 +214,13 @@ public sealed class TomoConfig
     public string ToJson() => JsonSerializer.Serialize(this, TomoJson.Options);
 
     /// <summary>Sets one value in a configuration file on disk, creating the file if needed (used by 'lcurve --update-config').</summary>
-    public static void UpdateFile(string path, IEnumerable<(string Path, double Value)> values)
+    public static void UpdateFile(string path, IEnumerable<(string Path, double Value)> values, IEnumerable<(string Path, JsonNode? Value)>? nodes = null)
     {
         JsonObject root = File.Exists(path)
             ? JsonNode.Parse(File.ReadAllText(path), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject ?? new JsonObject()
             : new JsonObject();
         foreach (var (p, v) in values) Apply(root, $"{p}={v.ToString("R", CultureInfo.InvariantCulture)}");
+        foreach (var (p, v) in nodes ?? []) Apply(root, $"{p}={v?.ToJsonString() ?? "null"}");
         File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 }

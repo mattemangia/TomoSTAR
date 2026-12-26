@@ -113,11 +113,12 @@ public static class Relocation
         s.InvertS = false;
         s.StationCorrections = false;
         s.JointHypocentres = true;
+        s.ConsistentEikonalSensitivities = false; // no velocity unknowns: their derivatives are not needed
         s.Layered = false;
         s.Adaptive.Enabled = false;
         s.Lattice.Enabled = false;
         s.DoubleDifference.Enabled = true;
-        var data = ObservationSet.FromCatalogue(catalogue, grid, true, true, minPhasesPerEvent, outside);
+        var data = ObservationSet.FromCatalogue(catalogue, grid, true, true, minPhasesPerEvent, outside, fixSparsePositions: true);
         if (data.Events.Count < 2) throw new InvalidOperationException("Double-difference relocation needs at least two events with enough phases.");
         log?.Invoke("Double-difference relocation: " + s.DoubleDifference.Describe() + "; velocities fixed.");
         var run = new TravelTimeTomography(grid, s, workFolder, log) { Background = background, CrossCorrelation = crossCorrelation }.Run(data, vp, vs, progress, ct);

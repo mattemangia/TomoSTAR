@@ -270,9 +270,9 @@ file are relative to the file.
 | `GridAdvice` | what the grid proposal may not choose: spacings, margin, top, bottom |
 | `StartingModel` | library name, file, `auto` (the project's model) |
 | `OutsideData` | `Exclude`, or `WhenRaysCross`: events and stations outside the grid are used when their rays cross it, on an enlarged forward grid with the 1-D model outside |
-| `MinPhasesPerEvent`, `AutomaticPicks` | data selection |
+| `MinPhasesPerEvent`, `AutomaticPicks` | data selection; events kept with fewer than four arrivals hold their catalogue position and only their origin time is estimated |
 | `UseOpenCl`, `Threads`, `OutputFormats` | computing and output |
-| `Tomography` | velocity inversion: `Iterations`, `InvertP`, `InvertS`, `Parameterization` (`VpVs` or `VpVpVs`), `JointHypocentres`, `StationCorrections`, `DampingVelocity`, `Smoothing`, `SRegularisationFactor`, `SmoothingMethod` (`Laplacian`, `Gradient`, `TotalVariation`, `EdgePreserving`), `VerticalSmoothingWeight`, `SmoothingScale`, `RayMethod`, `ForwardRefinement`, `MaxSlownessStep`, `MaxStepHalvings`, outlier rules, velocity bounds, `StartVpVs` (`FromModel`, `FromData` from the Wadati diagram, `Constant`), and the subsections `Adaptive`, `Lattice` and `DoubleDifference` |
+| `Tomography` | velocity inversion: `Iterations`, `InvertP`, `InvertS`, `Parameterization` (`VpVs` or `VpVpVs`), `JointHypocentres`, `StationCorrections`, `DampingVelocity`, `Smoothing`, `SRegularisationFactor`, `SmoothingMethod` (`Laplacian`, `Gradient`, `TotalVariation`, `EdgePreserving`), `VerticalSmoothingWeight`, `SmoothingScale`, `RayMethod`, `ForwardRefinement`, `ConsistentEikonalSensitivities`, `MinimumForwardDepthKm` (least bottom of the forward grid), `RegularisationUnits` (`Absolute`, or `RelativeToData`: damping and smoothing in units of the sensitivity of the data to a typical node, so that they hold on any grid; start from 0.2 and 0.5), `MaxSlownessStep`, `StepLimitQuantile`, `MaxStepHalvings`, outlier rules, velocity and Vp/Vs bounds, `StartVpVs` (`FromModel`, `FromData` from the Wadati diagram, `Constant`), and the subsections `Adaptive`, `Lattice` and `DoubleDifference` |
 | `Attenuation` | Q inversion: `Phase`, `Q0`, `EstimateQ0`, `Damping`, `Smoothing`, `StationTerms`, `DampingStation`, `SmoothingMethod`, `Adaptive`, `Lattice`, `LogParameterisation`, `NonlinearIterations`, Q bounds. Damping and smoothing are relative to the typical sensitivity of the t* to each parameter, so the same values hold whatever the background Q and the t* errors |
 | `Locator` | absolute location: grid search, Geiger iterations and damping, outliers, `FixDepth` |
 | `Relocation` | `Method`: `absolute` or `dd` |
@@ -358,8 +358,14 @@ parallel fast sweeping method (Zhao 2005; Detrixhe et al. 2013); devices without
 hold each time as a pair of floats. Travel-time tables are stored as memory-mapped files and reused
 when the model has not changed. Rays are traced back from the source along the gradient of the
 travel-time field (e.g. Rawlinson and Sambridge 2004), and each ray is integrated against the
-trilinear basis of the inversion grid to form its row of the sensitivity matrix. Straight rays are
-available for tests. Stations and events outside the inversion grid can be used when their rays
+trilinear basis of the inversion grid. On a coarse forward grid that path integral can differ from
+the derivative of the computed time, so the velocity inversion differentiates the discrete eikonal
+solution itself (`ConsistentEikonalSensitivities`, on by default): the upwind stencil of every node
+is recorded and its adjoint propagated from the event to the station, through the source
+neighbourhood and the interpolation of the velocities. Ray lengths still give the coverage and the
+t\* paths. This uses fast marching on the CPU and takes longer (a synthetic inversion of 7500 picks
+took 37 s instead of 9 s); set it to `false` for the path integrals and the OpenCL tables. Straight
+rays are available for tests. Stations and events outside the inversion grid can be used when their rays
 cross it: the forward grid is enlarged and holds the 1-D model outside.
 
 **Travel-time tomography.** The coupled velocity and hypocentre problem (Aki and Lee 1976; Thurber
@@ -369,8 +375,9 @@ Thurber 1993), the four hypocentral parameters of every event and, optionally, P
 with zero sum. Smoothing penalises the roughness of the total deviation from the starting model, not
 of each update, with second differences in km (so node spacing does not favour horizontal
 structure) and a vertical weight; gradient, total-variation (Rudin et al. 1992) and edge-preserving
-(Perona and Malik 1990) penalties are also available. Each step is shortened when it would change
-any slowness by more than `MaxSlownessStep`, and halved when it increases the weighted misfit.
+(Perona and Malik 1990) penalties are also available. Each step is shortened when the
+99th percentile of the slowness changes (`StepLimitQuantile`) exceeds `MaxSlownessStep`, and the few
+nodes still beyond it are clipped, so that badly constrained nodes do not hold back the others; it is halved when it increases the weighted misfit.
 Outliers are rejected on robust (MAD) statistics after removing each event's median residual. The
 minimum 1-D model (Kissling et al. 1994) is the same inversion with one velocity per layer. Double
 differences of neighbouring events (Waldhauser and Ellsworth 2000; Zhang and Thurber 2003) can be
@@ -382,7 +389,11 @@ correlation coefficient (Waldhauser and Ellsworth 2000).
 (Eberhart-Phillips 1986) are computed from the first linearised step for every damping and smoothing
 pair (for Q, from the complete inversion). For each smoothing the damping at the corner of log residual
 norm against log model norm is found: the point farthest from the chord between the two ends of the
-curve, each axis scaled to [0, 1] (of equally distant points the more regularised). The maximum of the
+curve, on the side of the origin, with both logarithmic axes on the same scale (of equally distant
+points the more regularised). Scaling each axis to [0, 1], as before version 1.4, could take the bend
+where the misfit stops growing for the corner and choose far too much damping. The weight of damping and
+smoothing against the data depends on the node spacing: `lcurve --update-config` stores the grid with the
+values, and `invert` warns when it runs on another spacing. The maximum of the
 curvature by finite differences, used before, was decided by rounding on the flat and vertical
 branches, where neighbouring points barely differ. The corners of the different smoothings form a
 second curve (misfit against roughness) whose corner gives the smoothing.
@@ -390,7 +401,8 @@ second curve (misfit against roughness) whose corner gives the smoothing.
 **Resolution tests.** A checkerboard (smooth sine cells), Gaussian spikes or tabular bodies of any
 strike and dip (Spakman and Nolet 1988; Humphreys and Clayton 1988) are added to the model, synthetic
 data are computed for the same source-receiver geometry with the same forward solver, Gaussian noise
-is added, and the data are inverted with the same settings. The tests cover Vp, Vs, Vp/Vs, the leakage
+is added in proportion to the uncertainty of each pick (the median pick gets the level asked for), and
+the data are inverted with the same settings and pick uncertainties. The tests cover Vp, Vs, Vp/Vs, the leakage
 of Vp and Vs structure into Vp/Vs, 1/Q, and the leakage of velocity errors into 1/Q; the correlation
 between true and recovered patterns is reported over the sampled and the well-sampled nodes (derivative
 weight sum, Toomey and Foulger 1989).
@@ -489,14 +501,16 @@ the slipping patches than `--mask-km` (0.1 km) are masked.
   results do not depend on the number of threads.
 - Travel-time tables, ray tracing, row assembly, relocation, picking and t\* run on all cores
   (`--threads N` to limit them).
-- With an OpenCL device (GPU), the eikonal tables are computed on the device in batches while the
+- With an OpenCL device (GPU), the eikonal tables (for the velocity inversion, only with
+  `ConsistentEikonalSensitivities` off) are computed on the device in batches while the
   CPU cores take tables from the other end of the queue, and LSQR runs entirely in device memory.
   A device is used only after it has solved a test problem and agreed with the CPU solver; any
   failure falls back to the CPU. `tomostar info` shows the SIMD width, the devices and the self-tests;
   `--no-opencl` forces the CPU.
 
 On a four-core laptop CPU without a GPU, the whole synthetic example (25 stations, 150 events,
-7500 picks, every step from picking to Q resolution tests) runs in about 45 s.
+7500 picks, every step from picking to Q resolution tests) ran in about 45 s
+with version 1.3; the consistent sensitivities of version 1.4 lengthen the velocity inversions.
 
 ## Optional MPI execution on HPC
 
@@ -598,7 +612,7 @@ bash figures.sh out figures
 ```
 
 The data: 3569 earthquakes, 209 stations of seven networks, 204,694 P and 108,995 S picks. On four
-cores of a 2.1 GHz Xeon without a GPU:
+cores of a 2.1 GHz Xeon without a GPU, with version 1.3:
 
 | Step | Result | Time |
 |---|---|---|
@@ -658,6 +672,8 @@ Project Partner Institutions, 1990), 3A (INGV, CNR-IGAG and CNR-IDPA, 2018), XO 
 - numerical kernels against closed-form answers (SIMD kernels, LSQR against the normal equations
   with and without damping, fast marching against straight rays in a homogeneous sphere to 1 %,
   trilinear interpolation of linear fields);
+- the derivatives of the discrete travel times against central differences, the L-curve corner on a
+  real curve, the step limiter, the independence of the relative regularisation from the data weights;
 - every file format by round trip (tables, `.qvol`, CSV and VTK headers, miniSEED) and a
   project folder read in place (SQLite catalogue with pick flags, relocations, t\*);
 - the pipeline on a synthetic data set with a known answer: automatic picks within 60 ms of the

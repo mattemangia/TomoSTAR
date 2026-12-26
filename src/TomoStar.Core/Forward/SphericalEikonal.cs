@@ -74,7 +74,7 @@ public static class SphericalEikonal
         fy = Math.Clamp(fy, 0, grid.Ny - 1);
         fz = Math.Clamp(fz, 0, grid.Nz - 1);
         var src = GeoMath.ToCartesian(lon, lat, dep);
-        var sSrc = grid.Interpolate(slowness, lon, lat, dep);
+        var integrationStep = Math.Max(1e-6, 0.5 * grid.MinSpacingKm());
         var r = GeoMath.EarthRadiusKm - dep;
         var hLon = Math.Max(1e-9, r * Math.Cos(lat * GeoMath.Deg2Rad) * grid.DLonRad);
         var hLat = r * grid.DLatRad;
@@ -90,11 +90,23 @@ public static class SphericalEikonal
         for (var i = Math.Max(0, i0 - ri); i <= Math.Min(grid.Nx - 1, i0 + ri); i++)
         {
             var idx = grid.Index(i, j, k);
-            var d = (grid.Cartesian(i, j, k) - src).Length;
+            var delta = grid.Cartesian(i, j, k) - src;
+            var d = delta.Length;
             // Always keep the enclosing cell so the source is never isolated.
             var inside = Math.Abs(i - fx) <= 1 && Math.Abs(j - fy) <= 1 && Math.Abs(k - fz) <= 1;
             if (d > radiusKm && !inside) continue;
-            seeds.Add(new SeedNode(idx, originTime + d * 0.5 * (sSrc + slowness[idx])));
+            // The source neighbourhood may span a sharp interface on a coarse horizontal grid.
+            // Averaging just the endpoint slownesses then makes times decrease across the
+            // interface and creates a false minimum that a backtracked ray cannot escape.
+            // Integrate the same interpolated slowness field as the forward model instead.
+            var pieces = Math.Max(1, (int)Math.Ceiling(d / integrationStep));
+            double sum = 0;
+            for (var part = 0; part < pieces; part++)
+            {
+                var point = GeoMath.FromCartesian(src + delta * ((part + 0.5) / pieces));
+                sum += grid.Interpolate(slowness, point.Lon, point.Lat, point.DepthKm);
+            }
+            seeds.Add(new SeedNode(idx, originTime + d * sum / pieces));
         }
         return seeds;
     }
@@ -105,6 +117,24 @@ public static class SphericalEikonal
         if (slowness.Length != g.Count) throw new ArgumentException("Slowness and grid differ in size.");
         if (seeds.Count == 0) throw new ArgumentException("No seed nodes.");
         var time = GC.AllocateUninitializedArray<double>(g.Count);
+        MarchField(metric, slowness, seeds, time, null, ct);
+        return time;
+    }
+
+    /// <summary>The CPU field and the actual winning upwind stencil of every node, for its discrete adjoint.</summary>
+    public static (double[] Time, ushort[] Stencil) SolveWithStencil(GridMetric metric, double[] slowness,
+        IReadOnlyList<SeedNode> seeds, CancellationToken ct = default)
+    {
+        if (slowness.Length != metric.Grid.Count || seeds.Count == 0) throw new ArgumentException("Invalid slowness or seeds.");
+        var time = new double[metric.Grid.Count];
+        var stencil = new ushort[metric.Grid.Count];
+        MarchField(metric, slowness, seeds, time, stencil, ct);
+        return (time, stencil);
+    }
+
+    private static void MarchField(GridMetric metric, double[] slowness, IReadOnlyList<SeedNode> seeds, double[] time, ushort[]? trace, CancellationToken ct)
+    {
+        var g = metric.Grid;
         Array.Fill(time, double.PositiveInfinity);
         // Seeded nodes are imposed, not computed: the upwind stencil right next to a point source
         // underestimates the time (the front is curved on the scale of one cell), so letting the
@@ -118,6 +148,7 @@ public static class SphericalEikonal
             if ((uint)s.Index >= (uint)g.Count || !(s.Time < time[s.Index])) continue;
             time[s.Index] = s.Time;
             status[s.Index] = Seed;
+            if (trace != null) trace[s.Index] = 512;
             heap.Set(s.Index, s.Time);
         }
         var march = new March(metric, slowness, time, status);
@@ -138,14 +169,15 @@ public static class SphericalEikonal
             if (k > 0) Update(idx - nxy, i, j, k - 1);
             if (k + 1 < nz) Update(idx + nxy, i, j, k + 1);
         }
-        return time;
+        return;
 
         void Update(int n, int i, int j, int k)
         {
             if (status[n] >= Alive) return; // Alive, or a seed
-            var t = march.SolveNode(n, i, j, k);
+            var t = march.SolveNode(n, i, j, k, out var stencil);
             if (!(t < time[n])) return;
             time[n] = t;
+            if (trace != null) trace[n] = stencil;
             status[n] = Trial;
             heap.Set(n, t);
         }
@@ -164,25 +196,27 @@ public static class SphericalEikonal
         private readonly double[] _hLon = m.HLon, _hLat = m.HLat;
         private readonly double _hR = m.HR;
 
-        public double SolveNode(int index, int i, int j, int k)
+        public double SolveNode(int index, int i, int j, int k, out ushort stencil)
         {
+            stencil = 0;
             var s = slowness[index];
             if (!(s > 0) || !double.IsFinite(s)) return double.PositiveInfinity;
             var nxy = _nx * _ny;
             Terms q = default;
-            Axis(index, i, _nx, 1, _hLon[k * _ny + j], ref q);
-            Axis(index, j, _ny, _nx, _hLat[k], ref q);
-            Axis(index, k, _nz, nxy, _hR, ref q);
+            Axis(index, i, _nx, 1, _hLon[k * _ny + j], ref q, 0);
+            Axis(index, j, _ny, _nx, _hLat[k], ref q, 1);
+            Axis(index, k, _nz, nxy, _hR, ref q, 2);
             if (q.Used == 0) return double.PositiveInfinity;
             q.Sort();
 
             for (var terms = q.Used; terms >= 1; terms--)
             {
                 double sw = 0, swt = 0, swt2 = 0;
+                var origin = q.T(0);
                 for (var r = 0; r < terms; r++)
                 {
                     var he = q.H(r);
-                    var te = q.T(r);
+                    var te = q.T(r) - origin;
                     var w = 1.0 / (he * he);
                     sw += w;
                     swt += w * te;
@@ -190,16 +224,20 @@ public static class SphericalEikonal
                 }
                 var disc = swt * swt - sw * (swt2 - s * s);
                 if (disc < 0) continue;
-                var root = (swt + Math.Sqrt(disc)) / sw;
+                var root = origin + (swt + Math.Sqrt(disc)) / sw;
                 var ok = true;
                 for (var r = 0; r < terms; r++)
                     if (root < q.N(r)) { ok = false; break; }
-                if (ok) return root;
+                if (ok)
+                {
+                    for (var r = 0; r < terms; r++) stencil |= q.Code(r);
+                    return root;
+                }
             }
             return double.PositiveInfinity;
         }
 
-        private void Axis(int index, int pos, int n, int stride, double h, ref Terms q)
+        private void Axis(int index, int pos, int n, int stride, double h, ref Terms q, int axis)
         {
             var minus = pos > 0 && status[index - stride] == Alive ? time[index - stride] : double.PositiveInfinity;
             var plus = pos + 1 < n && status[index + stride] == Alive ? time[index + stride] : double.PositiveInfinity;
@@ -217,8 +255,9 @@ public static class SphericalEikonal
             }
             if (!double.IsFinite(first)) return;
             var t2 = second >= 0 && status[second] == Alive ? time[second] : double.PositiveInfinity;
-            if (double.IsFinite(t2) && t2 <= first) q.Add((4 * first - t2) / 3, 2 * h / 3, first);
-            else q.Add(first, h, first);
+            var code = (ushort)((1 | (minus <= plus ? 0 : 2)) << (3 * axis));
+            if (double.IsFinite(t2) && t2 <= first) q.Add((4 * first - t2) / 3, 2 * h / 3, first, (ushort)(code | (4 << (3 * axis))));
+            else q.Add(first, h, first, code);
         }
     }
 
@@ -226,19 +265,21 @@ public static class SphericalEikonal
     private struct Terms
     {
         private double _t0, _t1, _t2, _h0, _h1, _h2, _n0, _n1, _n2;
+        private ushort _c0, _c1, _c2;
         public int Used;
+        public readonly ushort Code(int r) => r == 0 ? _c0 : r == 1 ? _c1 : _c2;
 
         public readonly double T(int r) => r == 0 ? _t0 : r == 1 ? _t1 : _t2;
         public readonly double H(int r) => r == 0 ? _h0 : r == 1 ? _h1 : _h2;
         public readonly double N(int r) => r == 0 ? _n0 : r == 1 ? _n1 : _n2;
 
-        public void Add(double t, double h, double n)
+        public void Add(double t, double h, double n, ushort code)
         {
             switch (Used++)
             {
-                case 0: _t0 = t; _h0 = h; _n0 = n; break;
-                case 1: _t1 = t; _h1 = h; _n1 = n; break;
-                default: _t2 = t; _h2 = h; _n2 = n; break;
+                case 0: _t0 = t; _h0 = h; _n0 = n; _c0 = code; break;
+                case 1: _t1 = t; _h1 = h; _n1 = n; _c1 = code; break;
+                default: _t2 = t; _h2 = h; _n2 = n; _c2 = code; break;
             }
         }
 
@@ -248,14 +289,14 @@ public static class SphericalEikonal
             if (Used >= 2 && _t0 > _t1) Swap01();
             if (Used == 3 && _t1 > _t2)
             {
-                (_t1, _t2) = (_t2, _t1); (_h1, _h2) = (_h2, _h1); (_n1, _n2) = (_n2, _n1);
+                (_t1, _t2) = (_t2, _t1); (_h1, _h2) = (_h2, _h1); (_n1, _n2) = (_n2, _n1); (_c1, _c2) = (_c2, _c1);
                 if (_t0 > _t1) Swap01();
             }
         }
 
         private void Swap01()
         {
-            (_t0, _t1) = (_t1, _t0); (_h0, _h1) = (_h1, _h0); (_n0, _n1) = (_n1, _n0);
+            (_t0, _t1) = (_t1, _t0); (_h0, _h1) = (_h1, _h0); (_n0, _n1) = (_n1, _n0); (_c0, _c1) = (_c1, _c0);
         }
     }
 

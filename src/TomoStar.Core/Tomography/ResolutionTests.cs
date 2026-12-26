@@ -186,17 +186,32 @@ public static class ResolutionTests
         foreach (var e in synth.Events) { e.Fixed = true; e.T0 = 0; }
         progress?.Report((0, "Synthetic data"));
         // Same domain as the inversion below: outside the grid the fixed background, never the pattern.
-        var domain = ForwardDomain.For(grid, settings.ForwardRefinement, synth.HasOutsidePoints, synth.Points(), background, bgVp, bgVs);
+        var domain = ForwardDomain.For(grid, settings.ForwardRefinement, synth.HasOutsidePoints, synth.Points(), background, bgVp, bgVs, minimumBottomDepthKm: settings.MinimumForwardDepthKm);
         var fwd = new RayKernels(grid, domain, settings.RayMethod, Path.Combine(workFolder, "synthetic"), log);
         var rows = fwd.Compute(synth, vpTrue.Select(v => 1 / v).ToArray(), vsTrue.Select(v => 1 / v).ToArray(), null, 0, null, 0, ct);
+        // The synthetic times are in the rows now and the tables are closed: free their disk before the inversion below
+        // builds its own set (kept, the two sets doubled the space the test needs).
+        DeleteTables(Path.Combine(workFolder, "synthetic", "tables"), log);
         var rnd = new Random(seed);
         var keep = new HashSet<int>();
+        // Every arrival keeps the uncertainty it has in the real inversion, so the data weigh against the damping and the
+        // smoothing as they do there; giving them all the noise level instead (as before) tested another inversion whenever
+        // the pick uncertainties differ from it. The noise follows the uncertainties: the median pick of each phase gets the
+        // requested level, a pick twice as uncertain twice as much.
+        var medianSigma = new Dictionary<Phase, double>();
+        foreach (var g in synth.Arrivals.GroupBy(a => a.Phase))
+        {
+            var sorted = g.Select(a => a.Sigma).Where(x => x > 0 && double.IsFinite(x)).OrderBy(x => x).ToArray();
+            medianSigma[g.Key] = sorted.Length > 0 ? sorted[sorted.Length / 2] : 0;
+        }
         foreach (var r in rows)
         {
             var a = synth.Arrivals[r.Arrival];
             var noise = a.Phase == Phase.S ? noiseS : noiseP;
-            a.Time = r.TCalc + noise * Gaussian(rnd);
-            a.Sigma = Math.Max(0.01, noise);
+            var median = medianSigma.GetValueOrDefault(a.Phase);
+            var known = a.Sigma > 0 && double.IsFinite(a.Sigma) && median > 0;
+            a.Time = r.TCalc + (known ? noise * a.Sigma / median : noise) * Gaussian(rnd);
+            a.Sigma = known ? Math.Max(0.01, a.Sigma) : Math.Max(0.01, noise);
             keep.Add(r.Arrival);
         }
         var data = Subset(synth, keep);
@@ -285,6 +300,18 @@ public static class ResolutionTests
             ErrorRms = sampled.Length > 0 ? Math.Sqrt(sampled.Average(i => diff[i] * diff[i])) : double.NaN,
             Dws = result.Dws, Attenuation = result
         };
+    }
+
+    private static void DeleteTables(string folder, Action<string>? log)
+    {
+        try
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log?.Invoke($"Synthetic travel-time tables left in {folder}: {e.Message}");
+        }
     }
 
     private static ObservationSet Subset(ObservationSet s, HashSet<int> keep)
