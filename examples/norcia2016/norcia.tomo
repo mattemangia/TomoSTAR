@@ -71,3 +71,8 @@ if missing ${OUT}/lcurve_q/summary.json
 end
 qtomo --damping ${json:${OUT}/lcurve_q/summary.json:Recommended.Damping} \
       --smoothing ${json:${OUT}/lcurve_q/summary.json:Recommended.Smoothing} --out ${OUT}/q --name q
+
+# 6. Checkerboard test of the Qp model on the rays of the t*, with the same regularisation.
+resolution --target Q --amplitude 30 \
+           --set Attenuation.Damping=${json:${OUT}/lcurve_q/summary.json:Recommended.Damping} \
+           --set Attenuation.Smoothing=${json:${OUT}/lcurve_q/summary.json:Recommended.Smoothing} --out ${OUT}/checker_q

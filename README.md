@@ -611,18 +611,24 @@ tomostar run norcia.tomo
 bash figures.sh out figures
 ```
 
-The data: 3569 earthquakes, 209 stations of seven networks, 204,694 P and 108,995 S picks. On four
-cores of a 2.1 GHz Xeon without a GPU, with version 1.3:
+The data: 3569 earthquakes, for which the bulletin gives 204,694 P and 108,995 S picks at stations
+all over Italy, and the metadata of 210 stations of seven networks around the sequence. The picks
+that enter the inversions are fewer: those of the stations that are in the metadata and inside the
+grid, 98,512 P and 82,916 S arrivals at 61 stations. The picks of 214 stations absent from the
+metadata and of 58 stations outside the grid are left out, and
+`tomostar` says so in a warning and in the line `Inversion data:` of each run. On four cores of a
+2.3 GHz Xeon without a GPU, with version 1.4:
 
 | Step | Result | Time |
 |---|---|---|
 | Absolute relocation in the starting 1-D model (Carannante et al., 2013, 2025) | 3569 of 3569 events located, median RMS 0.25 s | a few minutes |
-| Minimum 1-D model with station terms | RMS 0.258 s to 0.128 s | 102 s |
-| L-curve, 21 pairs of damping and smoothing | corner at damping 20, smoothing 30 | |
-| Vp and Vp/Vs tomography with hypocentres and station terms, 27 x 33 x 19 nodes | RMS 0.128 s to 0.103 s, variance reduction 34 % | 117 s |
-| The same on the adaptive grid | 5,595 cells, the same RMS | 123 s |
-| Checkerboard test, 12 x 12 x 6 km cells, 5 % | correlation 0.81 over the well-sampled nodes | |
-| t\* of the M >= 3.5 events, then Qp tomography | 2,810 P t\* from 283 events at 17 stations, reference Q 527, t\* RMS 12.6 ms to 9.8 ms | |
+| Minimum 1-D model with station terms | RMS 0.260 s to 0.128 s | 490 s |
+| L-curve, 21 pairs of damping and smoothing | corner at damping 50, smoothing 30 | |
+| Vp and Vp/Vs tomography with hypocentres and station terms, 27 x 33 x 19 nodes | RMS 0.128 s to 0.103 s, variance reduction 35 % | 648 s |
+| The same on the adaptive grid | 5,609 cells, RMS 0.104 s | 667 s |
+| Checkerboard test, 12 x 12 x 6 km cells, 5 % | correlation 0.74 over the well-sampled nodes | |
+| t\* of the M >= 3.5 events, then Qp tomography | 2,826 P t\* from 284 events at 17 stations, reference Q 523, t\* RMS 12.6 ms to 8.8 ms | |
+| Checkerboard test of Qp, 12 x 12 x 6 km cells, 30 % | correlation 0.42 over the well-sampled nodes | |
 
 **Vp change from the minimum 1-D model**, at 2, 6 and 10 km below sea level (nodes crossed by less
 than 50 km of ray are blank; dots: relocated earthquakes; triangles: stations). The model can be compared
@@ -649,9 +655,12 @@ recovered from synthetic times with noise, inverted with the same settings as th
 
 ![Checkerboard](docs/figures/norcia_checkerboard.png)
 
-**Qp** from the t\* of the M >= 3.5 events. With 17 stations the data resolve only weak lateral
-changes: the reference Q and the station terms (the site attenuation) already fit most of the t\*,
-and the L-curve keeps the 3-D model within a few per cent of the reference.
+**Qp** from the t\* of the M >= 3.5 events. With the regularisation at the corner of the L-curve
+(damping 20, smoothing 30) Qp goes from about 200 under the stations at 2 km to about 1000 at 6 km
+beneath the sequence, around a reference of 523. With 17 stations these changes are poorly
+constrained: a checkerboard of 12 x 12 x 6 km cells and 30 % in 1/Q is recovered with a correlation
+of 0.42 over the well-sampled nodes, so the figure shows what the data give, not a model to
+interpret; a denser set of waveforms is needed for that.
 
 ![Qp](docs/figures/norcia_qp.png)
 
